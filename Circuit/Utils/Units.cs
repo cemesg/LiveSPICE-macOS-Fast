@@ -21,20 +21,30 @@ namespace Circuit
         public static Units Parse(ref string s)
         {
             s = s.TrimEnd();
+
+            // Some backups for hard to type symbols: "ohm" in any case, and the Greek capital omega, which looks like
+            // the ohm sign. First, or the "m" of "ohm" would read as metres.
+            if (s.EndsWith("ohm", StringComparison.OrdinalIgnoreCase))
+            {
+                s = s.Substring(0, s.Length - 3);
+                return Ohm;
+            }
+            if (s.EndsWith("Ω", StringComparison.Ordinal))
+            {
+                s = s.Substring(0, s.Length - 1);
+                return Ohm;
+            }
+
+            // Ordinal, so a unit reads the same in every culture (and with invariant globalization).
             foreach (KeyValuePair<Units, string> i in names)
             {
-                if (s.EndsWith(i.Value))
+                if (s.EndsWith(i.Value, StringComparison.Ordinal))
                 {
                     s = s.Substring(0, s.Length - i.Value.Length);
                     return i.Key;
                 }
             }
-            // Some backups for hard to type symbols.
-            if (s.ToUpperInvariant().EndsWith("Ohm"))
-            {
-                s = s.Substring(0, s.Length - 3);
-                return Ohm;
-            }
+
             return None;
         }
 

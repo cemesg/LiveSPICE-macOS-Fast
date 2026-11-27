@@ -27,7 +27,7 @@
   <!-- http://www.frank.mif.pg.gda.pl/other/docs/Koren_Tubes.cir -->
   <Component _Type="Circuit.Triode, Circuit, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null"
        Mu="75.89" Name="V1" PartNumber="6SL7GT"
-			 Ex="1.233" Kg="1735.2" Kp="1725.27" Kvb="7.0" Rgk="2 kΩ" />
+			 Ex="1.233" Kg="1735.2" Kp="1725.27" Kvb="7.0" Rgk="2 kΩ" />
   <Component _Type="Circuit.Components.Pentode, Circuit, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null"
        Mu="13.94" Name="V1" PartNumber="6L6GC-JJ"
        Ex="1.063" Kg1="320.2" Kg2="4500" Kp="33.2" Kvb="29.6" Rgi="1 kΩ" />
