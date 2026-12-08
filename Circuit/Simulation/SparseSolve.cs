@@ -45,7 +45,10 @@ namespace Circuit
         // so the runtime check has some margin.
         private const double PlanPivotThreshold = 0.1;
         // Maximum number of plans for one system.
-        private const int MaxPivotPlans = 4;
+        // Each plan is generated as a separate unrolled decomposition, so large systems can only have a few (more makes
+        // the solve slower overall, even when it avoids some dense fallbacks). Small systems, where the dense solver is
+        // the alternative, can have more.
+        private static int MaxPivotPlans(int N) => N <= 20 ? 8 : 4;
 
         /// <summary>
         /// State of the sparse solver for one Newton iteration system. This is kept across compiles of the
@@ -94,7 +97,7 @@ namespace Circuit
             public void RecordFallback(double[][] Ab)
             {
                 ++Fallbacks;
-                if (planCount >= MaxPivotPlans || Volatile.Read(ref snapshotPending) != 0)
+                if (planCount >= MaxPivotPlans(N) || Volatile.Read(ref snapshotPending) != 0)
                     return;
                 for (int i = 0; i < N; ++i)
                 {
@@ -242,7 +245,7 @@ namespace Circuit
             foreach (SparseSystem sys in sparseSystems.Values)
             {
                 double[,] A = sys.TakeSnapshot();
-                if (A == null || sys.Plans.Count >= MaxPivotPlans)
+                if (A == null || sys.Plans.Count >= MaxPivotPlans(sys.N))
                     continue;
                 // If an existing plan can solve this matrix, the plan that failed was probably just tried first.
                 if (sys.Plans.Any(p => PlanWorks(p, sys.Pattern, A)))
