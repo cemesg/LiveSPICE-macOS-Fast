@@ -41,6 +41,7 @@ namespace Circuit
         /// Approximate size of each method of a split process, in expression nodes.
         /// </summary>
         public static int SplitMethodSize { get; set; } = 5000;
+        private const bool DeferKnownDeltas = true;
 
         private abstract class SplitStep
         {
@@ -63,6 +64,9 @@ namespace Circuit
             public Action<double[]>[] Prepare, Guess, Evaluate, Known;
             public Action<double[]> Solve;
             public Func<double[], bool> Update;
+            // If not null, the known deltas are computed and applied once, after the unknowns converge (see Update).
+            public Func<double[], bool> UpdateKnown;
+            public int[] VarSlots;
             public int Iterations;
 
             // Chord iterations: after a full Newton iteration, the following iterations of the same sample evaluate only
@@ -106,8 +110,9 @@ namespace Circuit
                             if (n <= ChordContraction * previous)
                             {
                                 previous = n;
-                                foreach (Action<double[]> i in Known)
-                                    i(S);
+                                if (UpdateKnown == null)
+                                    foreach (Action<double[]> i in Known)
+                                        i(S);
                                 if (Update(S))
                                     break;
                                 --it;
@@ -121,13 +126,26 @@ namespace Circuit
                         i(S);
                     Solve(S);
                     previous = Norm(S, DeltaSlots);
-                    foreach (Action<double[]> i in Known)
-                        i(S);
+                    if (UpdateKnown == null)
+                        foreach (Action<double[]> i in Known)
+                            i(S);
                     if (Update(S))
                         break;
                     chord = ChordSolve != null;
                     --it;
                 } while (it > 0);
+
+                if (UpdateKnown != null)
+                {
+                    // Compute the known deltas as the last iteration would have: with the unknowns before its update.
+                    for (int i = 0; i < VarSlots.Length; ++i)
+                        S[VarSlots[i]] -= S[DeltaSlots[i]];
+                    foreach (Action<double[]> i in Known)
+                        i(S);
+                    for (int i = 0; i < VarSlots.Length; ++i)
+                        S[VarSlots[i]] += S[DeltaSlots[i]];
+                    UpdateKnown(S);
+                }
             }
         }
 
@@ -504,6 +522,7 @@ namespace Circuit
                             code.Return(ok);
                         });
                     step.DeltaSlots = deltas.Select(d => slots[d]).ToArray();
+                    step.VarSlots = deltas.Select(d => slots[S.Unknowns.First(u => NewtonIteration.Delta(u).Equals(d))]).ToArray();
 
                     step.Known = S.KnownDeltas == null ? new Action<double[]>[0] :
                         Chunk(S.KnownDeltas, i => new[] { i.Right })
@@ -513,21 +532,51 @@ namespace Circuit
                                     code.Add(LinqExpr.Assign(code[i.Left], code.Compile(i.Right)));
                             })).ToArray();
 
-                    step.Update = CompileSplitFunction(slots, (code, Sv) =>
+                    // The known deltas are linear functions of the deltas of the system's unknowns. When the system's equations
+                    // don't read the variables of the known deltas, the iterations only need to update the unknowns: the known
+                    // variables can be updated once, after the unknowns converge.
+                    var knownVars = S.KnownDeltas == null ? new HashSet<Expression>() :
+                        new HashSet<Expression>(S.Unknowns.Where(u => S.KnownDeltas.Any(k => k.Left.Equals(NewtonIteration.Delta(u)))));
+                    var readByEquations = new HashSet<Expression>();
+                    var seenVars = new HashSet<Expression>(new IdentityComparer());
+                    void FindVars(Expression x)
+                    {
+                        if (!seenVars.Add(x))
+                            return;
+                        if (knownVars.Contains(x))
+                            readByEquations.Add(x);
+                        foreach (Expression i in Children(x))
+                            FindVars(i);
+                    }
+                    foreach (Expression x in rowExprs.SelectMany(i => i))
+                        FindVars(x);
+                    bool deferKnown = DeferKnownDeltas && knownVars.Count > 0 && readByEquations.Count == 0;
+
+                    Func<double[], bool> CompileUpdate(IEnumerable<Expression> vars, bool test) => CompileSplitFunction(slots, (code, Sv) =>
                     {
                         // bool done = true
                         LinqExpr done = code.ReDeclInit("done", true);
-                        foreach (Expression i in S.Unknowns)
+                        foreach (Expression i in vars)
                         {
                             LinqExpr v = code[i];
                             LinqExpr dv = code[NewtonIteration.Delta(i)];
                             // done &= (|dv| < |v|*epsilon)
-                            code.Add(LinqExpr.AndAssign(done, LinqExpr.LessThan(Abs(dv), MultiplyAdd(Abs(v), LinqExpr.Constant(1e-5), LinqExpr.Constant(1e-6)))));
+                            if (test)
+                                code.Add(LinqExpr.AndAssign(done, LinqExpr.LessThan(Abs(dv), MultiplyAdd(Abs(v), LinqExpr.Constant(1e-5), LinqExpr.Constant(1e-6)))));
                             // v += dv
                             code.Add(LinqExpr.AddAssign(v, dv));
                         }
                         code.Return(done);
                     });
+                    if (deferKnown)
+                    {
+                        step.Update = CompileUpdate(S.Unknowns.Where(i => !knownVars.Contains(i)), true);
+                        step.UpdateKnown = CompileUpdate(knownVars, false);
+                    }
+                    else
+                    {
+                        step.Update = CompileUpdate(S.Unknowns, true);
+                    }
                     steps.Add(step);
                 }
             }
