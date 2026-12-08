@@ -388,6 +388,48 @@ namespace Circuit
                                 Add(x);
                         return set;
                     }).ToList();
+                    // Subexpressions that more than one chunk uses are computed once per iteration, before the chunks, instead
+                    // of once in each chunk (the code generator only reuses subexpressions within a method).
+                    var useCount = new Dictionary<Expression, int>();
+                    foreach (var set in chunkSubexprs)
+                        foreach (Expression x in set)
+                            useCount[x] = useCount.TryGetValue(x, out int u) ? u + 1 : 1;
+                    var common = useCount.Where(i => i.Value > 1 && Worth(i.Key, evalSlots)).Select(i => i.Key)
+                        .OrderBy(i => CountNodes(i, new HashSet<Expression>(new IdentityComparer()))).ToList();
+                    // The common values the residuals and the known deltas need (with their common subexpressions), which the
+                    // chord iterations compute too.
+                    var commonSet = new HashSet<Expression>(common);
+                    var forRhs = new HashSet<Expression>();
+                    var seenRhs = new HashSet<Expression>(new IdentityComparer());
+                    void NeedRhs(Expression x)
+                    {
+                        if (!seenRhs.Add(x) || !Depends(x))
+                            return;
+                        if (commonSet.Contains(x))
+                            forRhs.Add(x);
+                        foreach (Expression i in Children(x))
+                            NeedRhs(i);
+                    }
+                    for (int i = 0; i < N; ++i)
+                        NeedRhs(eqs[i][1]);
+                    foreach (Expression x in knownExprs)
+                        NeedRhs(x);
+                    foreach (Expression x in common)
+                        evalSlots.Add(x, Anonymous());
+                    // Compile common values into their slots (smallest first, so larger ones read the smaller ones' slots).
+                    Action<double[]>[] CompileCommon(IEnumerable<Expression> xs) => Chunk(xs, i => new[] { i })
+                        .Select(chunk =>
+                        {
+                            var own = new HashSet<Expression>(chunk);
+                            var map = evalSlots.Where(i => !own.Contains(i.Key)).ToDictionary(i => i.Key, i => i.Value);
+                            return CompileSplitMethod(map, (code, Sv) =>
+                            {
+                                foreach (Expression i in chunk)
+                                    code.Add(LinqExpr.Assign(SlotExpr(Sv, evalSlots[i]), code.Compile(i)));
+                            });
+                        }).ToArray();
+                    Action<double[]>[] commonRhs = CompileCommon(common.Where(i => forRhs.Contains(i)));
+                    Action<double[]>[] commonJacobian = CompileCommon(common.Where(i => !forRhs.Contains(i)));
                     var shared = rowChunks.Select(i => new List<Expression>()).ToList();
                     var sharedSet = new HashSet<Expression>();
                     var visitedKnown = new HashSet<Expression>(new IdentityComparer());
@@ -411,7 +453,7 @@ namespace Circuit
                     foreach (Expression i in shared.SelectMany(i => i))
                         knownSlots.Add(i, Anonymous());
 
-                    step.Evaluate = rowChunks.Select((rows, c) => CompileSplitMethod(evalSlots, (code, Sv) =>
+                    step.Evaluate = commonRhs.Concat(commonJacobian).Concat(rowChunks.Select((rows, c) => CompileSplitMethod(evalSlots, (code, Sv) =>
                     {
                         foreach (int i in rows)
                         {
@@ -422,15 +464,15 @@ namespace Circuit
                         }
                         foreach (Expression i in shared[c])
                             code.Add(LinqExpr.Assign(SlotExpr(Sv, knownSlots[i]), code.Compile(i)));
-                    })).ToArray();
+                    }))).ToArray();
 
-                    step.EvaluateRhs = N < NewtonStep.ChordMinSize ? null : rowChunks.Select((rows, c) => CompileSplitMethod(evalSlots, (code, Sv) =>
+                    step.EvaluateRhs = N < NewtonStep.ChordMinSize ? null : commonRhs.Concat(rowChunks.Select((rows, c) => CompileSplitMethod(evalSlots, (code, Sv) =>
                     {
                         foreach (int i in rows)
                             code.Add(LinqExpr.Assign(SlotExpr(Sv, entries[i, N]), code.Compile(eqs[i][1])));
                         foreach (Expression i in shared[c])
                             code.Add(LinqExpr.Assign(SlotExpr(Sv, knownSlots[i]), code.Compile(i)));
-                    })).ToArray();
+                    }))).ToArray();
 
                     bool[,] present = new bool[N, N];
                     for (int i = 0; i < N; ++i)
