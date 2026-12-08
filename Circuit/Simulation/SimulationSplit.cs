@@ -65,6 +65,25 @@ namespace Circuit
             public Func<double[], bool> Update;
             public int Iterations;
 
+            // Chord iterations: after a full Newton iteration, the following iterations of the same sample evaluate only
+            // the right hand side and solve with the LU factors of that iteration (a "chord" or simplified Newton step).
+            // Only used for large systems, where evaluating the Jacobian and factoring it dominate.
+            public Action<double[]>[] EvaluateRhs;
+            public Func<double[], bool> ChordSolve;
+            public int[] DeltaSlots;
+            public const int ChordMinSize = 24;
+            // A chord step is accepted if it is at most this fraction of the previous step. Then the remaining error is at
+            // most the last step, so the convergence test stays valid.
+            private const double ChordContraction = 0.5;
+
+            private static double Norm(double[] S, int[] Slots)
+            {
+                double n = 0.0;
+                foreach (int i in Slots)
+                    n = Math.Max(n, Math.Abs(S[i]));
+                return n;
+            }
+
             public override void Run(double[] S)
             {
                 foreach (Action<double[]> i in Prepare)
@@ -72,15 +91,41 @@ namespace Circuit
                 foreach (Action<double[]> i in Guess)
                     i(S);
                 int it = Iterations;
+                bool chord = false;
+                double previous = double.PositiveInfinity;
                 do
                 {
+                    if (chord)
+                    {
+                        foreach (Action<double[]> i in EvaluateRhs)
+                            i(S);
+                        if (ChordSolve(S))
+                        {
+                            double n = Norm(S, DeltaSlots);
+                            // Comparisons with NaN are false, so a NaN step is rejected too.
+                            if (n <= ChordContraction * previous)
+                            {
+                                previous = n;
+                                foreach (Action<double[]> i in Known)
+                                    i(S);
+                                if (Update(S))
+                                    break;
+                                --it;
+                                continue;
+                            }
+                        }
+                        // The chord step didn't contract (or there are no factors): discard it, do a full iteration.
+                        chord = false;
+                    }
                     foreach (Action<double[]> i in Evaluate)
                         i(S);
                     Solve(S);
+                    previous = Norm(S, DeltaSlots);
                     foreach (Action<double[]> i in Known)
                         i(S);
                     if (Update(S))
                         break;
+                    chord = ChordSolve != null;
                     --it;
                 } while (it > 0);
             }
@@ -379,6 +424,20 @@ namespace Circuit
                             code.Add(LinqExpr.Assign(SlotExpr(Sv, knownSlots[i]), code.Compile(i)));
                     })).ToArray();
 
+                    step.EvaluateRhs = N < NewtonStep.ChordMinSize ? null : rowChunks.Select((rows, c) => CompileSplitMethod(evalSlots, (code, Sv) =>
+                    {
+                        foreach (int i in rows)
+                            code.Add(LinqExpr.Assign(SlotExpr(Sv, entries[i, N]), code.Compile(eqs[i][1])));
+                        foreach (Expression i in shared[c])
+                            code.Add(LinqExpr.Assign(SlotExpr(Sv, knownSlots[i]), code.Compile(i)));
+                    })).ToArray();
+
+                    bool[,] present = new bool[N, N];
+                    for (int i = 0; i < N; ++i)
+                        for (int j = 0; j < N; ++j)
+                            present[i, j] = entries[i, j] >= 0;
+                    LuStore lu = N >= NewtonStep.ChordMinSize && sparse.Plans.Count > 0 ? LayoutLuStore(present, sparse) : null;
+
                     step.Solve = CompileSplitMethod(slots, (code, Sv) =>
                     {
                         LinqExpr[,] a0 = new LinqExpr[N, N + 1];
@@ -386,10 +445,23 @@ namespace Circuit
                             for (int j = 0; j <= N; ++j)
                                 a0[i, j] = entries[i, j] >= 0 ? SlotExpr(Sv, entries[i, j]) : null;
                         ParamExpr[] x = deltas.Select((d, i) => code.Decl<double>("dx" + i)).ToArray();
-                        GenerateSparseSolve(code, LinqExpr.Constant(Ab), a0, x, sparse);
+                        GenerateSparseSolve(code, LinqExpr.Constant(Ab), a0, x, sparse, lu);
                         for (int j = 0; j < N; ++j)
                             code.Add(LinqExpr.Assign(code[deltas[j]], x[j]));
                     });
+
+                    if (lu != null)
+                        step.ChordSolve = CompileSplitFunction(slots, (code, Sv) =>
+                        {
+                            LinqExpr[] F = Enumerable.Range(0, N).Select(i => entries[i, N] >= 0 ? (LinqExpr)SlotExpr(Sv, entries[i, N]) : null).ToArray();
+                            ParamExpr[] x = deltas.Select((d, i) => code.Decl<double>("cx" + i)).ToArray();
+                            ParamExpr ok = code.Decl<bool>("chordok");
+                            GenerateChordSolve(code, lu, F, x, sparse, ok);
+                            for (int j = 0; j < N; ++j)
+                                code.Add(LinqExpr.IfThen(ok, LinqExpr.Assign(code[deltas[j]], x[j])));
+                            code.Return(ok);
+                        });
+                    step.DeltaSlots = deltas.Select(d => slots[d]).ToArray();
 
                     step.Known = S.KnownDeltas == null ? new Action<double[]>[0] :
                         Chunk(S.KnownDeltas, i => new[] { i.Right })

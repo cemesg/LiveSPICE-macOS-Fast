@@ -559,7 +559,105 @@ namespace Circuit
         // Generate the code that solves the system with the matrix entries a0 (column N is the right hand side, null
         // entries are zero) using the plans of System, or the dense solver if none of them work, assigning the solution
         // to x.
-        private static void GenerateSparseSolve(CodeGen code, LinqExpr Ab, LinqExpr[,] a0, ParamExpr[] x, SparseSystem System)
+        // Where the LU factors of each pivot plan are stored, so later Newton iterations can reuse them (a "chord" step:
+        // only the right hand side changes). Index 0 of the store holds the plan whose factors are stored, plus one (0: none).
+        private sealed class PlanLayout
+        {
+            public readonly Dictionary<(int, int), int> L = new Dictionary<(int, int), int>();
+            public readonly Dictionary<(int, int), int> U = new Dictionary<(int, int), int>();
+            public readonly int[] Inv;
+            // The elimination of the right hand side, in order: row i -= L[(i, pc)] * row pr.
+            public readonly List<(int Row, int PivotRow, int PivotCol)> Elimination = new List<(int, int, int)>();
+            public PlanLayout(int N) { Inv = new int[N]; }
+        }
+
+        private sealed class LuStore
+        {
+            public PlanLayout[] Layouts;
+            public double[] Values;
+        }
+
+        // Lay out the stored factors of every plan, by replaying the symbolic structure of GeneratePlan.
+        private static LuStore LayoutLuStore(bool[,] Present, SparseSystem System)
+        {
+            int N = System.N, next = 1;
+            var layouts = new PlanLayout[System.Plans.Count];
+            for (int p = 0; p < layouts.Length; ++p)
+            {
+                var plan = System.Plans[p];
+                var layout = layouts[p] = new PlanLayout(N);
+                bool[,] a = (bool[,])Present.Clone();
+                bool[] rowDone = new bool[N], colDone = new bool[N];
+                for (int k = 0; k < N; ++k)
+                {
+                    (int pr, int pc) = plan[k];
+                    List<int> rows = Enumerable.Range(0, N).Where(i => !rowDone[i] && i != pr && a[i, pc]).ToList();
+                    layout.Inv[k] = next++;
+                    rowDone[pr] = true;
+                    colDone[pc] = true;
+                    foreach (int i in rows)
+                    {
+                        layout.L[(i, pc)] = next++;
+                        layout.Elimination.Add((i, pr, pc));
+                        for (int j = 0; j < N; ++j)
+                            if (!colDone[j] && a[pr, j])
+                                a[i, j] = true;
+                    }
+                }
+                for (int k = 0; k < N; ++k)
+                {
+                    int pr = plan[k].Row;
+                    for (int k2 = k + 1; k2 < N; ++k2)
+                    {
+                        int c = plan[k2].Col;
+                        if (a[pr, c])
+                            layout.U[(pr, c)] = next++;
+                    }
+                }
+            }
+            return new LuStore { Layouts = layouts, Values = new double[next] };
+        }
+
+        // Solve with the stored factors and a new right hand side (the chord step). Returns false (in Result) if no
+        // factors are stored.
+        private static void GenerateChordSolve(CodeGen code, LuStore Store, LinqExpr[] F, ParamExpr[] x, SparseSystem System, ParamExpr Result)
+        {
+            int N = x.Length;
+            LinqExpr lu = LinqExpr.Constant(Store.Values);
+            LinqExpr At(int i) => LinqExpr.ArrayAccess(lu, LinqExpr.Constant(i));
+            string name = code.LabelName();
+            var end = LinqExpr.Label("chord_end_" + name);
+            LinqExpr which = code.DeclInit<int>("chordplan" + name, LinqExpr.Convert(At(0), typeof(int)));
+            code.Add(LinqExpr.Assign(Result, LinqExpr.Constant(false)));
+            for (int p = 0; p < Store.Layouts.Length; ++p)
+            {
+                var layout = Store.Layouts[p];
+                var plan = System.Plans[p];
+                var skip = LinqExpr.Label("chord_skip_" + name + "_" + p);
+                code.Add(LinqExpr.IfThen(LinqExpr.NotEqual(which, LinqExpr.Constant(p + 1)), LinqExpr.Goto(skip)));
+                LinqExpr[] f = Enumerable.Range(0, N).Select(i => (LinqExpr)code.DeclInit<double>("cf" + p + "_" + i, F[i] ?? LinqExpr.Constant(0.0))).ToArray();
+                foreach (var (i, pr, pc) in layout.Elimination)
+                    code.Add(LinqExpr.SubtractAssign(f[i], LinqExpr.Multiply(At(layout.L[(i, pc)]), f[pr])));
+                for (int k = N - 1; k >= 0; --k)
+                {
+                    (int pr, int pc) = plan[k];
+                    LinqExpr sum = f[pr];
+                    for (int k2 = k + 1; k2 < N; ++k2)
+                    {
+                        int c = plan[k2].Col;
+                        if (layout.U.TryGetValue((pr, c), out int u))
+                            sum = LinqExpr.Add(sum, LinqExpr.Multiply(At(u), x[c]));
+                    }
+                    code.Add(LinqExpr.Assign(x[pc], LinqExpr.Negate(LinqExpr.Multiply(sum, At(layout.Inv[k])))));
+                }
+                code.Add(LinqExpr.Assign(Result, LinqExpr.Constant(true)));
+                code.Add(LinqExpr.Goto(end));
+                code.Add(LinqExpr.Label(skip));
+            }
+            code.Add(LinqExpr.Label(end));
+        }
+
+        private static void GenerateSparseSolve(CodeGen code, LinqExpr Ab, LinqExpr[,] a0, ParamExpr[] x, SparseSystem System, LuStore Store = null)
         {
             int N = x.Length;
             int K = System.Plans.Count;
@@ -584,7 +682,9 @@ namespace Circuit
             for (int p = 0; p < K; ++p)
             {
                 code.Add(LinqExpr.Label(planLabels[p]));
-                GeneratePlan(code, a0, x, System.Plans[p], failed);
+                GeneratePlan(code, a0, x, System.Plans[p], failed, Store?.Values, Store?.Layouts[p]);
+                if (Store != null)
+                    code.Add(LinqExpr.Assign(LinqExpr.ArrayAccess(LinqExpr.Constant(Store.Values), LinqExpr.Constant(0)), LinqExpr.Constant((double)(p + 1))));
                 code.Add(LinqExpr.Goto(success));
             }
 
@@ -603,6 +703,8 @@ namespace Circuit
                     code.Add(LinqExpr.Assign(LinqExpr.ArrayAccess(Abi, LinqExpr.Constant(j)), a0[i, j] ?? LinqExpr.Constant(0.0)));
             }
             code.Add(LinqExpr.Call(sys, typeof(SparseSystem).GetMethod(nameof(SparseSystem.RecordFallback)), Ab));
+            if (Store != null)
+                code.Add(LinqExpr.Assign(LinqExpr.ArrayAccess(LinqExpr.Constant(Store.Values), LinqExpr.Constant(0)), LinqExpr.Constant(0.0)));
             code.Add(LinqExpr.Call(
                 GetMethod<Simulation>(Vector.IsHardwareAccelerated ? nameof(SolveVector) : nameof(Solve), Ab.Type, typeof(int), typeof(int)),
                 Ab,
@@ -618,7 +720,7 @@ namespace Circuit
         }
 
         // Generate the LU decomposition and back substitution for one plan. Jumps to Failed if a pivot is too small.
-        private static void GeneratePlan(CodeGen code, LinqExpr[,] a0, ParamExpr[] x, (int Row, int Col)[] Plan, System.Linq.Expressions.LabelTarget Failed)
+        private static void GeneratePlan(CodeGen code, LinqExpr[,] a0, ParamExpr[] x, (int Row, int Col)[] Plan, System.Linq.Expressions.LabelTarget Failed, double[] Store = null, PlanLayout Layout = null)
         {
             int N = x.Length;
 
@@ -652,12 +754,16 @@ namespace Circuit
                 code.Add(LinqExpr.IfThen(LinqExpr.Not(ok), LinqExpr.Goto(Failed)));
 
                 inv[k] = code.DeclInit<double>("inv" + k, LinqExpr.Divide(LinqExpr.Constant(1.0), p));
+                if (Store != null)
+                    code.Add(LinqExpr.Assign(LinqExpr.ArrayAccess(LinqExpr.Constant(Store), LinqExpr.Constant(Layout.Inv[k])), inv[k]));
                 rowDone[pr] = true;
                 colDone[pc] = true;
 
                 foreach (int i in rows)
                 {
                     LinqExpr l = code.DeclInit<double>("l" + i + "_" + pc, LinqExpr.Multiply(a[i, pc], inv[k]));
+                    if (Store != null)
+                        code.Add(LinqExpr.Assign(LinqExpr.ArrayAccess(LinqExpr.Constant(Store), LinqExpr.Constant(Layout.L[(i, pc)])), l));
                     for (int j = 0; j <= N; ++j)
                     {
                         if ((j < N && colDone[j]) || a[pr, j] == null)
@@ -681,7 +787,11 @@ namespace Circuit
                 {
                     int c = Plan[k2].Col;
                     if (a[pr, c] != null)
+                    {
                         sum = LinqExpr.Add(sum, LinqExpr.Multiply(a[pr, c], x[c]));
+                        if (Store != null)
+                            code.Add(LinqExpr.Assign(LinqExpr.ArrayAccess(LinqExpr.Constant(Store), LinqExpr.Constant(Layout.U[(pr, c)])), a[pr, c]));
+                    }
                 }
                 code.Add(LinqExpr.Assign(x[pc], LinqExpr.Negate(LinqExpr.Multiply(sum, inv[k]))));
             }
