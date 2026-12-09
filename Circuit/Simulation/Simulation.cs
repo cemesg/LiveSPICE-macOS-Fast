@@ -277,6 +277,17 @@ namespace Circuit
         public void Compile() { CompileProcess(); }
 
         /// <summary>
+        /// Continue from the state of another simulation of the same circuit.
+        /// </summary>
+        public void CopyStateFrom(Simulation Other)
+        {
+            n = Other.n;
+            foreach (KeyValuePair<Expression, GlobalExpr<double>> i in globals)
+                if (Other.globals.TryGetValue(i.Key, out GlobalExpr<double> other))
+                    i.Value.Value = other.Value;
+        }
+
+        /// <summary>
         /// Replace the solution being simulated, keeping the state of the simulation. The new solution is compiled
         /// on the calling thread, and then swapped in atomically. This can be called from a background thread while
         /// another thread is calling Run: Run continues with the previous solution until the new one is ready.

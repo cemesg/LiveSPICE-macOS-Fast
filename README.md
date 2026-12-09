@@ -40,6 +40,16 @@ dotnet run -c Release test "Examples/*.schx"
 
 The VST3 plugin is built with CMake and the VST3 SDK, see [LiveSPICEVst3/README.md](LiveSPICEVst3/README.md).
 
+Headless Linux runner and LV2 plugin
+------------------------------------
+
+`LiveSPICE.Headless` is a console host for the simulation core, and `LiveSPICE.Avalonia`, `LiveSPICE.PluginLinux`
+and `Native/LiveSPICE.LV2` are a Linux GUI and LV2 plugin (by Jegor van Opdorp). To process a WAV file:
+
+```bash
+dotnet run --project LiveSPICE.Headless/LiveSPICE.Headless.csproj "Tests/Examples/MXR Distortion +.schx" --input-wav in.wav --output-wav out.wav
+```
+
 Real-time performance
 ---------------------
 

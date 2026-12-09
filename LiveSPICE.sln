@@ -41,6 +41,7 @@ EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "LiveSPICEVst3", "LiveSPICEVst3", "{E1384D96-ABEE-4C67-8546-8B467379C350}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LiveSPICEVst3.Managed", "LiveSPICEVst3\Managed\LiveSPICEVst3.Managed.csproj", "{EC7ABC4C-524C-47B6-8CFE-4DC040BEAA7A}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LiveSPICE.Headless", "LiveSPICE.Headless\LiveSPICE.Headless.csproj", "{FF178A26-25B0-462A-9927-4FD42C710136}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -104,6 +105,10 @@ Global
 		{EC7ABC4C-524C-47B6-8CFE-4DC040BEAA7A}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{EC7ABC4C-524C-47B6-8CFE-4DC040BEAA7A}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{EC7ABC4C-524C-47B6-8CFE-4DC040BEAA7A}.Release|Any CPU.Build.0 = Release|Any CPU
+		{FF178A26-25B0-462A-9927-4FD42C710136}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{FF178A26-25B0-462A-9927-4FD42C710136}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{FF178A26-25B0-462A-9927-4FD42C710136}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{FF178A26-25B0-462A-9927-4FD42C710136}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
