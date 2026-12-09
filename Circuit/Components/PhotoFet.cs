@@ -158,23 +158,11 @@ namespace Circuit
 
         public override void Analyze(Analysis Mna)
         {
-            bool live = Mna.IsNamedLive(Name);
-            Expression ron = Mna.DeclareParameter(
-                Name, "Ron", Vactrol.PositionOf((double)Ron, LiveRonMinimum, LiveRonMaximum),
-                p => Vactrol.ValueAt(p, LiveRonMinimum, LiveRonMaximum),
-                LiveRonMinimum, LiveRonMaximum, Value: (double)Ron, Live: live);
-            Expression roff = Mna.DeclareParameter(
-                Name, "Roff", Vactrol.PositionOf((double)Roff, LiveRoffMinimum, LiveRoffMaximum),
-                p => Vactrol.ValueAt(p, LiveRoffMinimum, LiveRoffMaximum),
-                LiveRoffMinimum, LiveRoffMaximum, Value: (double)Roff, Live: live);
-            Expression settle = Mna.DeclareParameter(
-                Name, "Response", Vactrol.PositionOf((double)Response, LiveResponseMinimum, LiveResponseMaximum),
-                p => Vactrol.ValueAt(p, LiveResponseMinimum, LiveResponseMaximum),
-                LiveResponseMinimum, LiveResponseMaximum, Value: (double)Response, Live: live);
-            Expression pinchOff = Mna.DeclareParameter(
-                Name, "PinchOff", Vactrol.PositionOf((double)PinchOff, LivePinchMinimum, LivePinchMaximum),
-                p => Vactrol.ValueAt(p, LivePinchMinimum, LivePinchMaximum),
-                LivePinchMinimum, LivePinchMaximum, Value: (double)PinchOff, Live: live);
+            // This branch has no live (symbolic) parameters, so the figures are constants.
+            Expression ron = (double)Ron;
+            Expression roff = (double)Roff;
+            Expression settle = (double)Response;
+            Expression pinchOff = (double)PinchOff;
 
             // The LED half is an ordinary diode, and its current is the only thing that crosses.
             Expression iLed = Diode.Analyze(Mna, Name + "d", Anode, Cathode, IS, n);
