@@ -265,9 +265,11 @@ namespace Circuit
                 needReset |= Reset;
 
                 Settings settings = new Settings(this);
-                // If the running build would be thrown away, cancel it.
+                // If the running build would be replaced, cancel it: a build for a circuit that changed again (a knob
+                // turned further) would only be heard briefly before the build for the latest circuit replaces it, and
+                // it delays that build. Its work is done again by the build for the latest request.
                 bool sameSimulation = requestedSettings != null && settings.SameTimeStep(requestedSettings) && settings.Iterations == requestedSettings.Iterations;
-                if (Reset || !sameSimulation)
+                if (Solve || Reset || !sameSimulation)
                 {
                     cancel.Cancel();
                     cancel = new CancellationTokenSource();
