@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Util;
 
 namespace Circuit
@@ -63,10 +65,32 @@ namespace Circuit
         /// <param name="Analysis">Analysis from the circuit to solve.</param>
         /// <param name="TimeStep">Discretization timestep.</param>
         /// <param name="Log">Where to send output.</param>
+        /// <param name="Cancel">Checked between the steps of the solve, throws OperationCanceledException if cancelled.</param>
+        /// <param name="Progress">Receives progress updates, may be null.</param>
+        /// <param name="SteadyState">If false, skip the steady state analysis used to find initial conditions.
+        /// The initial conditions are only used to start a new simulation, so this can be skipped when the solution
+        /// is used to update a running simulation (see Simulation.UpdateSolution).</param>
         /// <returns>TransientSolution describing the solution of the circuit.</returns>
-        public static TransientSolution Solve(Analysis Analysis, Expression TimeStep, IEnumerable<Arrow> InitialConditions, ILog Log)
+        /// <summary>
+        /// Convergence threshold for the steady-state solve that produces the initial conditions. NSolve's
+        /// default of 1e-6 is an absolute bound on residuals in amperes and volts, which is loose for a node
+        /// carrying microamps (it left a common emitter's bias 1.4e-4 V off). 1e-12 is the value
+        /// flesheatinggames/LiveSPICE@23c899f chose from a sweep over every schematic in the repository.
+        /// </summary>
+        public const double SteadyStateEpsilon = 1e-12;
+
+        public static TransientSolution Solve(
+            Analysis Analysis,
+            Expression TimeStep,
+            IEnumerable<Arrow> InitialConditions,
+            ILog Log,
+            CancellationToken Cancel,
+            IProgress<BuildProgress> Progress = null,
+            bool SteadyState = true)
         {
             Expression h = TimeStep;
+            Cancel.ThrowIfCancellationRequested();
+            Progress?.Report(new BuildProgress(BuildStage.SteadyState, 0, "Preparing system of equations"));
 
             Log.WriteLine(MessageType.Info, "Building solution for h={0}", TimeStep.ToString());
 
@@ -90,6 +114,41 @@ namespace Circuit
             List<Expression> dy_dt = y.Where(i => mna.Any(j => j.DependsOn(D(i, t)))).Select(i => D(i, t)).ToList();
             Log.WriteLine(MessageType.Verbose, "Differential unknowns: {0}", String.Join(", ", dy_dt));
 
+            // The steady state analysis (for initial conditions) and the transient analysis are independent, so
+            // run the steady state analysis concurrently with the transient analysis.
+            ILog log = SteadyState ? new SynchronizedLog(Log) : Log;
+            // Copy lists before starting SolveSteadyState concurrently: SolveTransient calls
+            // system.Solve(dy_dt), which mutates dy_dt in place via PartialSolve.
+            List<Equal> ssMna = SteadyState ? mna.ToList() : null;
+            List<Expression> ssY = SteadyState ? y.ToList() : null;
+            List<Expression> ssDyDt = SteadyState ? dy_dt.ToList() : null;
+            Task<List<Arrow>> steadyState = SteadyState
+                ? Task.Run(() => SolveSteadyState(Analysis, ssMna, ssY, ssDyDt, InitialConditions, log, Cancel), Cancel)
+                : Task.FromResult(InitialConditions.ToList());
+            try
+            {
+                List<SolutionSet> solutions = SolveTransient(Analysis, h, mna, y, dy_dt, log, Cancel, Progress);
+
+                if (!steadyState.IsCompleted)
+                    Progress?.Report(new BuildProgress(BuildStage.Transient, 1, "Waiting for steady state analysis"));
+                List<Arrow> initial = steadyState.GetAwaiter().GetResult();
+
+                return new TransientSolution(
+                    h,
+                    solutions,
+                    initial);
+            }
+            catch (Exception)
+            {
+                // Don't leave an unobserved exception in the steady state task.
+                steadyState.ContinueWith(i => i.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                throw;
+            }
+        }
+
+        // Find the steady state solution of the system, for initial conditions.
+        private static List<Arrow> SolveSteadyState(Analysis Analysis, List<Equal> mna, List<Expression> y, List<Expression> dy_dt, IEnumerable<Arrow> InitialConditions, ILog Log, CancellationToken Cancel)
+        {
             // Find steady state solution for initial conditions.
             List<Arrow> initial = InitialConditions.ToList();
             Log.WriteLine(MessageType.Info, "Performing steady state analysis...");
@@ -104,28 +163,125 @@ namespace Circuit
                 // Evaluate variables at t=0.
                 .OfType<Equal>(), y.Select(j => j.Substitute(t, 0)));
 
-            // Solve partitions independently.
+            // Solve partitions independently (linearly reduce each partition before NSolve).
             foreach (SystemOfEquations i in dc.Partition())
             {
+                Cancel.ThrowIfCancellationRequested();
                 LogExpressions(Log, MessageType.Verbose, "Steady state system for partition:", i.Select(j => Equal.New(j, 0)));
                 try
                 {
-                    List<Arrow> part = i.Equations.Select(j => Equal.New(j, 0)).NSolve(i.Unknowns.Select(j => Arrow.New(j, 0)));
-                    initial.AddRange(part);
-                    LogExpressions(Log, MessageType.Verbose, "Initial conditions:", part); 
+                    i.RowReduce();
+                    List<Arrow> linearDc = i.Solve();
+                    List<Arrow> solvedDc = new List<Arrow>(linearDc.Count + i.Unknowns.Count());
+                    if (i.Unknowns.Any())
+                    {
+                        List<Arrow> nl = i.Equations.Select(j => Equal.New(j, 0)).NSolve(i.Unknowns.Select(j => Arrow.New(j, 0)), SteadyStateEpsilon, 64);
+                        solvedDc.AddRange(nl);
+                    }
+                    foreach (Arrow a in linearDc)
+                        solvedDc.Add(Arrow.New(a.Left, a.Right.Evaluate(solvedDc)));
+                    initial.AddRange(solvedDc);
+                    LogExpressions(Log, MessageType.Verbose, "Initial conditions:", solvedDc);
                 }
-                catch (Exception)
+                catch (Exception Ex)
                 {
-                    Log.WriteLine(MessageType.Warning, "Failed to find partition initial conditions, simulation may be unstable.");
+                    // <b>The message, rather than only the fact.</b> This used to say a partition had
+                    // failed and nothing about why, which makes the one circuit somebody is looking
+                    // at the one circuit the log cannot help with: "did not converge" and "the
+                    // matrix is singular" are different problems with different fixes, and telling
+                    // them apart meant editing the core and rebuilding.
+                    Log.WriteLine(MessageType.Warning,
+                        "Failed to find partition initial conditions, simulation may be unstable: " + Ex.Message);
+                    // <b>And, on request, the partition itself.</b> Knowing that Newton failed does
+                    // not say which of a circuit's partitions failed or what was in it, and the two
+                    // questions that matter next are exactly those: a partition of three unknowns
+                    // that will not converge is a different problem from one of forty. Stompbench
+                    // milestone C11 found an unwired output buffer contributing an exponential
+                    // between two nodes that nothing else touched — a subsystem singular in the two
+                    // voltages separately — and the equations printed here are what showed it.
+                    //
+                    // Behind an environment variable because a failing partition can be dozens of
+                    // lines and this runs inside an audio application.
+                    if (Environment.GetEnvironmentVariable("SB_PARTITION") == "1")
+                    {
+                        Log.WriteLine(MessageType.Warning, "  unknowns: " + string.Join(", ", i.Unknowns));
+                        foreach (Expression eq in i.Equations)
+                            Log.WriteLine(MessageType.Warning, "  0 == " + eq.ToString());
+                    }
                 }
             }
 
+            return initial;
+        }
+
+        // Pivot tie factor that favors sparse pivots over large ones (SystemOfEquations.PivotTieFactor).
+        private const double SparsePivotTieFactor = 1000;
+
+        /// <summary>
+        /// Row reduce a partition and find the solutions of the unknowns that can be solved linearly. The pivot choice
+        /// changes how many unknowns can be solved linearly, and how large the remaining (nonlinear) equations are, and
+        /// neither pivoting rule is best for every circuit. So both are tried, and the result with fewer unknowns left
+        /// for Newton's method (then smaller expressions) is used.
+        /// </summary>
+        private static (SystemOfEquations, List<Arrow>) SolveLinear(SystemOfEquations F)
+        {
+            if (F.Unknowns.Count() <= 2)
+            {
+                F.RowReduce();
+                return (F, F.Solve());
+            }
+
+            // The two attempts are independent, so they run in parallel.
+            var rows = F.Select(i => i.ToList()).ToList();
+            var unknowns = F.Unknowns.ToList();
+            var candidates = new[] { 8.0, SparsePivotTieFactor }.AsParallel().AsOrdered().Select(tie =>
+            {
+                var G = new SystemOfEquations(rows, unknowns) { PivotTieFactor = tie };
+                G.RowReduce();
+                List<Arrow> linear = G.Solve();
+                long size = linear.Sum(i => (long)i.Right.ToString().Length) + G.Sum(i => (long)i.ToString().Length);
+                return (G, linear, Unknowns: (long)G.Unknowns.Count(), Size: size);
+            }).ToList();
+            var best = candidates.OrderBy(i => i.Unknowns).ThenBy(i => i.Size).First();
+            return (best.G, best.linear);
+        }
+
+        /// <summary>
+        /// Find the linear solutions for the Newton deltas ly. As in SolveLinear, both pivoting rules are tried; here the
+        /// result with fewer nonzeros in the remaining Newton system (then smaller expressions) is used, because the work
+        /// of each Newton iteration depends on them.
+        /// </summary>
+        private static (SystemOfEquations, IEnumerable<Arrow>) SolveNewtonDeltas(List<KeyValuePair<Expression, Expression>>[] Rows, List<Expression> Dy, List<Expression> Ly)
+        {
+            var candidates = (Dy.Count <= 2 ? new[] { 8.0 } : new[] { 8.0, SparsePivotTieFactor }).AsParallel().AsOrdered().Select(tie =>
+            {
+                var S = new SystemOfEquations(Rows, Dy) { PivotTieFactor = tie };
+                // Solve removes the unknowns it solves from the list it is given, so each attempt needs its own copy.
+                List<Expression> ly = Ly.ToList();
+                S.RowReduce(ly);
+                List<Arrow> solved = S.Solve(ly);
+                List<Expression> unknowns = S.Unknowns.ToList();
+                long nonzeros = S.Sum(i => (long)unknowns.Count(j => !i[j].EqualsZero()));
+                long size = solved.Sum(i => (long)i.Right.ToString().Length) + S.Sum(i => (long)i.ToString().Length);
+                return (S, solved, Nonzeros: nonzeros, Size: size);
+            }).ToList();
+            var best = candidates.OrderBy(i => i.Nonzeros).ThenBy(i => i.Size).First();
+            return (best.S, best.solved);
+        }
+
+        // Solve the discretized system for transient simulation.
+        private static List<SolutionSet> SolveTransient(Analysis Analysis, Expression h, List<Equal> mna, List<Expression> y, List<Expression> dy_dt, ILog Log, CancellationToken Cancel, IProgress<BuildProgress> Progress)
+        {
             // Transient analysis of the system.
+            Cancel.ThrowIfCancellationRequested();
+            Progress?.Report(new BuildProgress(BuildStage.Transient, 0, "Performing transient analysis"));
             Log.WriteLine(MessageType.Info, "Performing transient analysis...");
 
             SystemOfEquations system = new SystemOfEquations(mna.Substitute(SinglePoleSwitch.ExcludeOpen).OfType<Equal>(), dy_dt.Concat(y));
 
-            // Solve the diff eq for dy/dt and integrate the results.
+            // Solve the diff eq for dy/dt and integrate the results. Prefer sparse pivots: the exact (rational) constants
+            // don't need large pivots, and a sparser result makes the rest of the solution cheaper to simulate.
+            system.PivotTieFactor = SparsePivotTieFactor;
             system.RowReduce(dy_dt);
             system.BackSubstitute(dy_dt);
             LogExpressions(Log, MessageType.Verbose, "Differential equations:", system.Where(i => i.DependsOn(dy_dt)).Select(i => Equal.New(i, 0)));
@@ -144,12 +300,19 @@ namespace Circuit
             List<SolutionSet> solutions = new List<SolutionSet>();
 
             // Partition the system into independent systems of equations.
+            // Note that Partition reuses the systems it returns, so it must be enumerated lazily.
+            int totalUnknowns = system.Unknowns.Count(), solvedUnknowns = 0;
             foreach (SystemOfEquations F in system.Partition())
             {
+                Cancel.ThrowIfCancellationRequested();
+                int unknowns = F.Unknowns.Count();
+                Progress?.Report(new BuildProgress(BuildStage.Transient, 0.1 + 0.9 * solvedUnknowns / Math.Max(totalUnknowns, 1),
+                    string.Format("Solving a system of {0} unknowns ({1}/{2} solved)", unknowns, solvedUnknowns, totalUnknowns)));
+                solvedUnknowns += unknowns;
                 Log.WriteLine(MessageType.Verbose, "Partition unknowns: {0}", String.Join(", ", F.Unknowns));
                 // Find linear solutions for y. Linear systems should be completely solved here.
-                F.RowReduce();
-                IEnumerable<Arrow> linear = F.Solve();
+                (SystemOfEquations G, List<Arrow> linearG) = SolveLinear(F);
+                IEnumerable<Arrow> linear = linearG;
                 if (linear.Any())
                 {
                     linear = Factor(linear);
@@ -158,28 +321,33 @@ namespace Circuit
                 }
 
                 // If there are any variables left, there are some non-linear equations requiring numerical techniques to solve.
-                if (F.Unknowns.Any())
+                if (G.Unknowns.Any())
                 {
                     // The variables of this system are the newton iteration updates.
-                    List<Expression> dy = F.Unknowns.Select(i => NewtonIteration.Delta(i)).ToList();
+                    List<Expression> dy = G.Unknowns.Select(i => NewtonIteration.Delta(i)).ToList();
 
                     // Compute JxF*dy + F(y0) == 0.
-                    SystemOfEquations nonlinear = new SystemOfEquations(
-                        F.Select(i => i.Gradient(F.Unknowns).Select(j => new KeyValuePair<Expression, Expression>(NewtonIteration.Delta(j.Key), j.Value))
-                            .Append(new KeyValuePair<Expression, Expression>(1, i))),
-                        dy);
+                    // The gradients of the equations are independent and can be expensive, compute them in parallel.
+                    List<LinearCombination> Fi = G.ToList();
+                    List<Expression> Fy = G.Unknowns.ToList();
+                    var rows = new List<KeyValuePair<Expression, Expression>>[Fi.Count];
+                    Parallel.For(0, Fi.Count, new ParallelOptions() { CancellationToken = Cancel }, k =>
+                    {
+                        rows[k] = Fi[k].Gradient(Fy).Select(j => new KeyValuePair<Expression, Expression>(NewtonIteration.Delta(j.Key), j.Value))
+                            .Append(new KeyValuePair<Expression, Expression>(1, Fi[k])).ToList();
+                    });
+                    SystemOfEquations nonlinear = new SystemOfEquations(rows, dy);
 
                     // ly is the subset of y that can be found linearly.
                     List<Expression> ly = dy.Where(j => !nonlinear.Any(i => i[j].DependsOn(NewtonIteration.DeltaOf(j)))).ToList();
 
-                    // Find linear solutions for dy. 
-                    nonlinear.RowReduce(ly);
-                    IEnumerable<Arrow> solved = nonlinear.Solve(ly);
+                    // Find linear solutions for dy.
+                    IEnumerable<Arrow> solved;
+                    (nonlinear, solved) = SolveNewtonDeltas(rows, dy, ly);
                     solved = Factor(solved);
 
                     // Initial guess for y[t] = y[t - h].
-                    IEnumerable<Arrow> guess = F.Unknowns.Select(i => Arrow.New(i, i.Substitute(t, t - h))).ToList();
-                    guess = Factor(guess);
+                    IEnumerable<Arrow> guess = G.Unknowns.Select(i => Arrow.New(i, i.Substitute(t, t - h))).ToList();
 
                     // Newton system equations.
                     IEnumerable<LinearCombination> equations = nonlinear.Equations.Buffer();
@@ -198,11 +366,9 @@ namespace Circuit
             // Solutions from `Solve` might depend on previous solutions, so we need to make sure to emit the solutions in the order that satisifies such dependencies.
             solutions.Reverse();
 
-            return new TransientSolution(
-                h,
-                solutions,
-                initial);
+            return solutions;
         }
+        public static TransientSolution Solve(Analysis Analysis, Expression TimeStep, IEnumerable<Arrow> InitialConditions, ILog Log) { return Solve(Analysis, TimeStep, InitialConditions, Log, CancellationToken.None); }
         public static TransientSolution Solve(Analysis Analysis, Expression TimeStep, ILog Log) { return Solve(Analysis, TimeStep, new Arrow[] { }, Log); }
         public static TransientSolution Solve(Analysis Analysis, Expression TimeStep) { return Solve(Analysis, TimeStep, new Arrow[] { }, new NullLog()); }
 
@@ -230,6 +396,15 @@ namespace Circuit
                 Log.WriteLines(Type, List.Select(i => "  " + i));
                 Log.WriteLine(Type, "");
             }
+        }
+
+        // Serializes writes to a log, for logging from multiple threads.
+        private class SynchronizedLog : ILog
+        {
+            private readonly ILog log;
+            public SynchronizedLog(ILog Log) { log = Log; }
+            public void WriteLine(MessageType Type, string Text, params object[] Format) { lock (log) log.WriteLine(Type, Text, Format); }
+            public void WriteLines(MessageType Type, IEnumerable<string> Lines) { lock (log) log.WriteLines(Type, Lines); }
         }
 
         private static void LogExpressions(ILog Log, MessageType Type, string Title, IEnumerable<Expression> Expressions)

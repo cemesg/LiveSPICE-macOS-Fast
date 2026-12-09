@@ -123,6 +123,8 @@ namespace Circuit
             switch (Prefix)
             {
                 case "u": return "\u03BC";
+                // The micro sign, which keyboards type, looks like the Greek mu but isn't it.
+                case "\u00B5": return "\u03BC";
                 default: return Prefix;
             }
         }

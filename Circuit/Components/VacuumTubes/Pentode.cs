@@ -5,11 +5,36 @@ using System.ComponentModel;
 
 namespace Circuit.Components
 {
+    /// <summary>
+    /// Which equation computes the pentode's plate and screen current. Both share the same parameters
+    /// (Mu, Ex, Kg1, Kg2, Kp, Kvb) but a parameter set is only valid for the equation it was fitted with.
+    /// </summary>
+    public enum PentodeModel
+    {
+        /// <summary>
+        /// The original equation: E1 = Vpk/Kp * ln(1+exp(Kp*(1/Mu + Vgk/sqrt(Kvb + Vg2k^2)))), i.e. scaled by the
+        /// PLATE voltage, so plate current rises ~Vpk^Ex with no saturation above the knee. The default, so every
+        /// existing schematic renders exactly as before.
+        /// </summary>
+        PlateScaled,
+
+        /// <summary>
+        /// Koren's published tetrode form: E1 = Vg2k/Kp * ln(1+exp(Kp*(1/Mu + Vgk/Vg2k))), scaled by the SCREEN
+        /// voltage. Fits datasheet currents at Vp ~ Vs and at Vs below Vp, and gives realistic plate current at low
+        /// plate voltage. Vg2k is floored at 1 V so the expression stays defined with the screen at or below the cathode.
+        /// </summary>
+        Koren,
+    }
+
     [Category("Vacuum Tubes")]
     [DisplayName("Pentode")]
     public class Pentode : Component
     {
         private Terminal _plate, _grid, _grid2, _cathode;
+
+        private PentodeModel _model = PentodeModel.PlateScaled;
+        [Serialize, Description("Equation used for plate and screen current. A parameter set is only valid for the model it was fitted with.")]
+        public PentodeModel Model { get { return _model; } set { _model = value; NotifyChanged(nameof(Model)); } }
 
         private double _mu = 10.7;
         [Serialize, Category("Koren"), Description("Voltage gain.")]
@@ -46,6 +71,26 @@ namespace Circuit.Components
         private Quantity vg = new Quantity(13, Units.V);
         [Serialize, Category("Koren")]
         public Quantity Vg { get { return vg; } set { if (vg.Set(value)) NotifyChanged(nameof(Vg)); } }
+
+        // EMITTER FORK: interelectrode capacitance, ported from Triode's SimulateCapacitances.
+        // Only control-grid/plate/cathode caps are modeled (no screen-grid terms) -- matches
+        // what fitted datasheet data is normally available for beam-power/pentode output tubes.
+        // Opt-in, defaults false: existing circuits are unaffected until they set this true.
+        private bool simulateCapacitances;
+        [Serialize, Category("Koren")]
+        public bool SimulateCapacitances { get { return simulateCapacitances; } set { simulateCapacitances = value; NotifyChanged(nameof(SimulateCapacitances)); } }
+
+        private Quantity _cgp = new Quantity(2.4e-12m, Units.F);
+        [Serialize, Description("Grid to plate capacitance.")]
+        public Quantity Cgp { get { return _cgp; } set { _cgp = value; NotifyChanged(nameof(Cgp)); } }
+
+        private Quantity _cgk = new Quantity(2.3e-12m, Units.F);
+        [Serialize, Description("Grid to cathode capacitance.")]
+        public Quantity Cgk { get { return _cgk; } set { _cgk = value; NotifyChanged(nameof(Cgk)); } }
+
+        private Quantity _cpk = new Quantity(9e-13m, Units.F);
+        [Serialize, Description("Plate to cathode capacitance.")]
+        public Quantity Cpk { get { return _cpk; } set { _cpk = value; NotifyChanged(nameof(Cpk)); } }
 
         public Pentode()
         {
@@ -100,8 +145,20 @@ namespace Circuit.Components
             var vgk = _grid.V - _cathode.V;
             var vg2k = _grid2.V - _cathode.V;
 
-            var E1 = vpk / Kp * Ln1Exp(Kp * ((1.0 / Mu) + (vgk * Binary.Power(Kvb + vg2k * vg2k, -.5))));
-            var iKoren = Call.If(E1 > 0, Binary.Power(E1, Ex), 0);
+            // The softplus^Ex lookup table stands in for Ln1Exp(..)^Ex in both models.
+            var spFn = Triode.GetKorenSoftplusPowLut(Ex);
+            Expression iKoren;
+            switch (_model)
+            {
+                case PentodeModel.Koren:
+                    var vs = Call.If(vg2k > 1.0, vg2k, 1.0);
+                    iKoren = Binary.Power(vs / Kp, Ex) * Call.New(spFn, Kp * ((1.0 / Mu) + (vgk / vs)));
+                    break;
+                default:    // PentodeModel.PlateScaled: the original equation, unchanged
+                    var w = Kp * ((1.0 / Mu) + (vgk * Binary.Power(Kvb + vg2k * vg2k, -.5)));
+                    iKoren = Call.If(vpk > 0, Binary.Power(vpk / Kp, Ex) * Call.New(spFn, w), 0);
+                    break;
+            }
             var ip = Call.If(vpk > 0, iKoren / Kg1 * Call.ArcTan(vpk / Kvb), 0);
 
             var vg = (Real)Vg;
@@ -115,6 +172,13 @@ namespace Circuit.Components
             var ig = Call.If(vgk < vg - knee, 0, Call.If(vgk > vg + knee, (vgk - vg) / rg1, a * vgk * vgk + b * vgk + c));
             var ig2 = iKoren / Kg2;
             var ik = -(ip + ig + ig2);
+
+            if (SimulateCapacitances)
+            {
+                Capacitor.Analyze(Mna, Name + "_cgp", _plate, _grid, _cgp);
+                Capacitor.Analyze(Mna, Name + "_cgk", _grid, _cathode, _cgk);
+                Capacitor.Analyze(Mna, Name + "_cpk", _plate, _cathode, _cpk);
+            }
 
             Mna.AddTerminal(_plate, ip);
             Mna.AddTerminal(_grid, ig);
