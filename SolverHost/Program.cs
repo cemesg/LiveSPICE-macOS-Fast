@@ -23,22 +23,28 @@ namespace LiveSPICE.SolverHost
         }
 
         // Solving uses several cores. When the process that started this is running a simulation, solve with low
-        // priority, so the solver doesn't take time from its audio thread (solving takes longer).
+        // priority, so the solver doesn't take time from its audio thread.
+        //
+        // On macOS this used to be "background" priority (PRIO_DARWIN_BG), but that also confines the process to the
+        // efficiency cores and throttles it: updating the Mesa Mark IIC++ after a knob change took 12.4 s instead of
+        // 2.4 s. A lower nice value keeps the solver below the host's normal threads, and the audio thread (which runs
+        // with real-time priority) above it, without restricting it to the slow cores. An unprivileged process can't
+        // raise its priority again, so once lowered it stays lowered; that only matters for solving a new circuit,
+        // while nothing is playing, when there is nothing to compete with.
         private static void SetBackground(bool Background)
         {
             try
             {
                 if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                    // Background priority runs on the efficiency cores, when there are any.
-                    setpriority(PRIO_DARWIN_PROCESS, 0, Background ? PRIO_DARWIN_BG : 0);
+                    setpriority(PRIO_PROCESS, 0, Background ? BackgroundNice : 0);
                 else
                     Process.GetCurrentProcess().PriorityClass = Background ? ProcessPriorityClass.BelowNormal : ProcessPriorityClass.Normal;
             }
             catch (Exception) { }
         }
 
-        private const int PRIO_DARWIN_PROCESS = 4;
-        private const int PRIO_DARWIN_BG = 0x1000;
+        private const int PRIO_PROCESS = 0;
+        private const int BackgroundNice = 10;
         [DllImport("libc")]
         private static extern int setpriority(int which, int who, int prio);
     }
