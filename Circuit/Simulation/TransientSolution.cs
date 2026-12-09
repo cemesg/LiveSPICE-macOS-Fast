@@ -71,6 +71,14 @@ namespace Circuit
         /// The initial conditions are only used to start a new simulation, so this can be skipped when the solution
         /// is used to update a running simulation (see Simulation.UpdateSolution).</param>
         /// <returns>TransientSolution describing the solution of the circuit.</returns>
+        /// <summary>
+        /// Convergence threshold for the steady-state solve that produces the initial conditions. NSolve's
+        /// default of 1e-6 is an absolute bound on residuals in amperes and volts, which is loose for a node
+        /// carrying microamps (it left a common emitter's bias 1.4e-4 V off). 1e-12 is the value
+        /// flesheatinggames/LiveSPICE@23c899f chose from a sweep over every schematic in the repository.
+        /// </summary>
+        public const double SteadyStateEpsilon = 1e-12;
+
         public static TransientSolution Solve(
             Analysis Analysis,
             Expression TimeStep,
@@ -167,7 +175,7 @@ namespace Circuit
                     List<Arrow> solvedDc = new List<Arrow>(linearDc.Count + i.Unknowns.Count());
                     if (i.Unknowns.Any())
                     {
-                        List<Arrow> nl = i.Equations.Select(j => Equal.New(j, 0)).NSolve(i.Unknowns.Select(j => Arrow.New(j, 0)));
+                        List<Arrow> nl = i.Equations.Select(j => Equal.New(j, 0)).NSolve(i.Unknowns.Select(j => Arrow.New(j, 0)), SteadyStateEpsilon, 64);
                         solvedDc.AddRange(nl);
                     }
                     foreach (Arrow a in linearDc)
