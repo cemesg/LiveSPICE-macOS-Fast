@@ -214,6 +214,61 @@ namespace Circuit
             return initial;
         }
 
+        // Pivot tie factor that favors sparse pivots over large ones (SystemOfEquations.PivotTieFactor).
+        private const double SparsePivotTieFactor = 1000;
+
+        /// <summary>
+        /// Row reduce a partition and find the solutions of the unknowns that can be solved linearly. The pivot choice
+        /// changes how many unknowns can be solved linearly, and how large the remaining (nonlinear) equations are, and
+        /// neither pivoting rule is best for every circuit. So both are tried, and the result with fewer unknowns left
+        /// for Newton's method (then smaller expressions) is used.
+        /// </summary>
+        private static (SystemOfEquations, List<Arrow>) SolveLinear(SystemOfEquations F)
+        {
+            if (F.Unknowns.Count() <= 2)
+            {
+                F.RowReduce();
+                return (F, F.Solve());
+            }
+
+            // The two attempts are independent, so they run in parallel.
+            var rows = F.Select(i => i.ToList()).ToList();
+            var unknowns = F.Unknowns.ToList();
+            var candidates = new[] { 8.0, SparsePivotTieFactor }.AsParallel().AsOrdered().Select(tie =>
+            {
+                var G = new SystemOfEquations(rows, unknowns) { PivotTieFactor = tie };
+                G.RowReduce();
+                List<Arrow> linear = G.Solve();
+                long size = linear.Sum(i => (long)i.Right.ToString().Length) + G.Sum(i => (long)i.ToString().Length);
+                return (G, linear, Unknowns: (long)G.Unknowns.Count(), Size: size);
+            }).ToList();
+            var best = candidates.OrderBy(i => i.Unknowns).ThenBy(i => i.Size).First();
+            return (best.G, best.linear);
+        }
+
+        /// <summary>
+        /// Find the linear solutions for the Newton deltas ly. As in SolveLinear, both pivoting rules are tried; here the
+        /// result with fewer nonzeros in the remaining Newton system (then smaller expressions) is used, because the work
+        /// of each Newton iteration depends on them.
+        /// </summary>
+        private static (SystemOfEquations, IEnumerable<Arrow>) SolveNewtonDeltas(List<KeyValuePair<Expression, Expression>>[] Rows, List<Expression> Dy, List<Expression> Ly)
+        {
+            var candidates = (Dy.Count <= 2 ? new[] { 8.0 } : new[] { 8.0, SparsePivotTieFactor }).AsParallel().AsOrdered().Select(tie =>
+            {
+                var S = new SystemOfEquations(Rows, Dy) { PivotTieFactor = tie };
+                // Solve removes the unknowns it solves from the list it is given, so each attempt needs its own copy.
+                List<Expression> ly = Ly.ToList();
+                S.RowReduce(ly);
+                List<Arrow> solved = S.Solve(ly);
+                List<Expression> unknowns = S.Unknowns.ToList();
+                long nonzeros = S.Sum(i => (long)unknowns.Count(j => !i[j].EqualsZero()));
+                long size = solved.Sum(i => (long)i.Right.ToString().Length) + S.Sum(i => (long)i.ToString().Length);
+                return (S, solved, Nonzeros: nonzeros, Size: size);
+            }).ToList();
+            var best = candidates.OrderBy(i => i.Nonzeros).ThenBy(i => i.Size).First();
+            return (best.S, best.solved);
+        }
+
         // Solve the discretized system for transient simulation.
         private static List<SolutionSet> SolveTransient(Analysis Analysis, Expression h, List<Equal> mna, List<Expression> y, List<Expression> dy_dt, ILog Log, CancellationToken Cancel, IProgress<BuildProgress> Progress)
         {
@@ -224,7 +279,9 @@ namespace Circuit
 
             SystemOfEquations system = new SystemOfEquations(mna.Substitute(SinglePoleSwitch.ExcludeOpen).OfType<Equal>(), dy_dt.Concat(y));
 
-            // Solve the diff eq for dy/dt and integrate the results.
+            // Solve the diff eq for dy/dt and integrate the results. Prefer sparse pivots: the exact (rational) constants
+            // don't need large pivots, and a sparser result makes the rest of the solution cheaper to simulate.
+            system.PivotTieFactor = SparsePivotTieFactor;
             system.RowReduce(dy_dt);
             system.BackSubstitute(dy_dt);
             LogExpressions(Log, MessageType.Verbose, "Differential equations:", system.Where(i => i.DependsOn(dy_dt)).Select(i => Equal.New(i, 0)));
@@ -254,8 +311,8 @@ namespace Circuit
                 solvedUnknowns += unknowns;
                 Log.WriteLine(MessageType.Verbose, "Partition unknowns: {0}", String.Join(", ", F.Unknowns));
                 // Find linear solutions for y. Linear systems should be completely solved here.
-                F.RowReduce();
-                IEnumerable<Arrow> linear = F.Solve();
+                (SystemOfEquations G, List<Arrow> linearG) = SolveLinear(F);
+                IEnumerable<Arrow> linear = linearG;
                 if (linear.Any())
                 {
                     linear = Factor(linear);
@@ -264,15 +321,15 @@ namespace Circuit
                 }
 
                 // If there are any variables left, there are some non-linear equations requiring numerical techniques to solve.
-                if (F.Unknowns.Any())
+                if (G.Unknowns.Any())
                 {
                     // The variables of this system are the newton iteration updates.
-                    List<Expression> dy = F.Unknowns.Select(i => NewtonIteration.Delta(i)).ToList();
+                    List<Expression> dy = G.Unknowns.Select(i => NewtonIteration.Delta(i)).ToList();
 
                     // Compute JxF*dy + F(y0) == 0.
                     // The gradients of the equations are independent and can be expensive, compute them in parallel.
-                    List<LinearCombination> Fi = F.ToList();
-                    List<Expression> Fy = F.Unknowns.ToList();
+                    List<LinearCombination> Fi = G.ToList();
+                    List<Expression> Fy = G.Unknowns.ToList();
                     var rows = new List<KeyValuePair<Expression, Expression>>[Fi.Count];
                     Parallel.For(0, Fi.Count, new ParallelOptions() { CancellationToken = Cancel }, k =>
                     {
@@ -284,13 +341,13 @@ namespace Circuit
                     // ly is the subset of y that can be found linearly.
                     List<Expression> ly = dy.Where(j => !nonlinear.Any(i => i[j].DependsOn(NewtonIteration.DeltaOf(j)))).ToList();
 
-                    // Find linear solutions for dy. 
-                    nonlinear.RowReduce(ly);
-                    IEnumerable<Arrow> solved = nonlinear.Solve(ly);
+                    // Find linear solutions for dy.
+                    IEnumerable<Arrow> solved;
+                    (nonlinear, solved) = SolveNewtonDeltas(rows, dy, ly);
                     solved = Factor(solved);
 
                     // Initial guess for y[t] = y[t - h].
-                    IEnumerable<Arrow> guess = F.Unknowns.Select(i => Arrow.New(i, i.Substitute(t, t - h))).ToList();
+                    IEnumerable<Arrow> guess = G.Unknowns.Select(i => Arrow.New(i, i.Substitute(t, t - h))).ToList();
 
                     // Newton system equations.
                     IEnumerable<LinearCombination> equations = nonlinear.Equations.Buffer();
