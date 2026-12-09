@@ -407,7 +407,8 @@ namespace Circuit
             // Compiling allocates memory that is only used while compiling. A garbage collection while compiling would
             // pause all threads (including the audio thread) for a long time, because all that memory is still in use.
             // Avoid collections while compiling, the garbage is collected later, when collecting it is cheap.
-            using (new NoGCRegion(newSimulation ? 256L * 1024 * 1024 : NoGCRegion.UpdateBytes))
+            long allocatedBefore = TotalAllocatedBytes();
+            using (new NoGCRegion(newSimulation ? 256L * 1024 * 1024 : UpdateRegionBytes()))
             if (newSimulation)
             {
                 // Prepare the new simulation while the output is silent, so the work (and the garbage collections it
@@ -439,7 +440,38 @@ namespace Circuit
                 current.Update(solution, S.Input, S.Output);
                 simulationSettings = S;
             }
+            // Remember how much compiling allocates, to size the region for the next update.
+            long allocated = TotalAllocatedBytes() - allocatedBefore;
+            if (newSimulation)
+            {
+                newCompileBytes = allocated;
+                updateCompileBytes = 0;
+            }
+            else
+            {
+                updateCompileBytes = allocated;
+            }
             Report(BuildStage.Done, 1, "Simulation ready");
+        }
+
+        // GC.GetTotalAllocatedBytes, which this library's target (.NET Standard 2.0) doesn't have, but the runtimes it runs
+        // on do. Returns 0 if it isn't available.
+        private static readonly Func<bool, long> getTotalAllocatedBytes = (Func<bool, long>)typeof(GC)
+            .GetMethod("GetTotalAllocatedBytes", new[] { typeof(bool) })?.CreateDelegate(typeof(Func<bool, long>));
+        private static long TotalAllocatedBytes() { return getTotalAllocatedBytes != null ? getTotalAllocatedBytes(false) : 0; }
+
+        // Bytes allocated by the last compile of a new simulation, and of an update. Only used by the build thread.
+        private long newCompileBytes = 0, updateCompileBytes = 0;
+
+        // Size of the no-GC region for updating the running simulation. A garbage collection during the update would
+        // pause the audio thread, so the region must hold everything the update allocates. Large circuits allocate
+        // more than NoGCRegion.UpdateBytes (the Mesa Mark IIC++ allocates about 130 MB), so the size is estimated
+        // from the previous compiles of this circuit, with some margin.
+        private long UpdateRegionBytes()
+        {
+            const long MaxBytes = 1024L * 1024 * 1024;
+            long estimate = updateCompileBytes > 0 ? updateCompileBytes * 3 / 2 : newCompileBytes / 2;
+            return Math.Min(Math.Max(estimate, NoGCRegion.UpdateBytes), MaxBytes);
         }
 
         // Forwards progress from the solver to the Progress event, synchronously (Progress<T> would post it
